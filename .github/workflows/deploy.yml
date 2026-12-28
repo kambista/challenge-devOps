@@ -1,0 +1,175 @@
+name: Deploy reports
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      version:
+        required: false
+        type: string
+        default: ''
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
+permissions:
+  contents: read
+  packages: write
+  id-token: write # Identidad de corta duración para GCP, sin claves guardadas.
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # GKE es compartido: los despliegues de un mismo ambiente van de uno en uno.
+    concurrency:
+      group: deploy-${{ inputs.service_name }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      SERVICE: ${{ inputs.service_name }}
+      TARGET: ${{ inputs.environment }}
+      VERSION: ${{ inputs.version }}
+      CLUSTER: kambista
+      # Vacías: se publica en GHCR y se despliega solo en kind.
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      GCP_REGION: ${{ vars.GCP_REGION }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validar entradas y resolver versión
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TARGET" in qa|production) ;; *) echo "::error::Ambiente inválido"; exit 2;; esac
+          if [[ $TARGET == production && $GITHUB_REF != refs/heads/main ]]; then
+            echo "::error::Producción solo se despliega desde main"; exit 2
+          fi
+          [[ $SERVICE =~ ^[a-z]([a-z0-9-]{0,47}[a-z0-9])?$ && $SERVICE != mongodb ]] || { echo "::error::service_name inválido"; exit 2; }
+          tag=${VERSION:-v$GITHUB_RUN_NUMBER}
+          [[ $tag =~ ^v[1-9][0-9]*$ ]] || { echo "::error::Versión inválida: usa v1, v2, v3…"; exit 2; }
+          if [[ -n $GCP_PROJECT_ID ]]; then
+            [[ -n $GCP_REGION ]] || { echo "::error::Falta la variable GCP_REGION"; exit 2; }
+            registry="$GCP_REGION-docker.pkg.dev/$GCP_PROJECT_ID/reports"
+          else
+            registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          fi
+          echo "IMAGE=$registry/$SERVICE:$tag" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Verificar código y scripts
+        run: |
+          npm ci --ignore-scripts
+          npm run lint
+          npm test
+          shellcheck scripts/*.sh gcp/*.sh
+      - name: Autenticar en GHCR
+        if: vars.GCP_PROJECT_ID == ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Autenticar en GCP
+        id: gcp
+        if: vars.GCP_PROJECT_ID != ''
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+      - name: Autenticar en Artifact Registry
+        if: vars.GCP_PROJECT_ID != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ vars.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.gcp.outputs.auth_token }}
+      - name: Publicar versión o recuperar una existente
+        run: |
+          set -euo pipefail
+          if [[ -n "$VERSION" ]]; then
+            docker pull "$IMAGE"
+          elif output=$(docker pull "$IMAGE" 2>&1); then
+            # La etiqueta ya existe: solo vale si es de este commit (reintento). Nunca se sobrescribe.
+            revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
+            [[ $revision == "$GITHUB_SHA" ]] || { echo "::error::$IMAGE ya existe con otro commit"; exit 1; }
+          elif ! grep -qiE 'manifest unknown|name unknown|not found|denied' <<< "$output"; then
+            # Sin certeza de que la etiqueta esté libre no se publica (por ejemplo, un corte de red).
+            echo "$output" >&2; echo "::error::No se pudo consultar $IMAGE"; exit 1
+          else
+            docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+            docker push "$IMAGE"
+          fi
+          echo "### $TARGET · $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          docker inspect -f '{{json .RepoDigests}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Instalar Skaffold
+        run: |
+          curl -fsSL --retry 3 https://storage.googleapis.com/skaffold/releases/v2.16.1/skaffold-linux-amd64 -o "$RUNNER_TEMP/skaffold"
+          echo "1cbeea85aa14ba603dbc2bbdfa7bfde5644d7988beed0fdc0fd1c67298d4cf67  $RUNNER_TEMP/skaffold" | sha256sum -c -
+          sudo install -m 755 "$RUNNER_TEMP/skaffold" /usr/local/bin/skaffold
+          skaffold version
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          # Mismas versiones que en la prueba local.
+          version: v0.31.0
+          kubectl_version: v1.35.0
+          cluster_name: kambista
+          wait: 120s
+      - name: Renderizar, validar y desplegar
+        run: scripts/deploy.sh "$TARGET" "$SERVICE" "$IMAGE"
+      - name: Probar también los manifiestos corregidos
+        if: inputs.environment == 'qa'
+        run: |
+          docker tag "$IMAGE" reports-api:v1
+          scripts/troubleshoot.sh fixed
+      - name: Instalar y comprobar el monitoreo
+        if: inputs.environment == 'qa'
+        run: scripts/monitoring.sh "reports-$TARGET"
+      - name: Recoger diagnósticos
+        if: always()
+        run: |
+          mkdir -p .artifacts
+          if [[ $(kubectl config current-context) == kind-kambista ]]; then
+            for ns in "reports-$TARGET" devops-test monitoring; do
+              if kubectl get ns "$ns" >/dev/null 2>&1; then
+                scripts/diagnose.sh "$ns" 2>&1 | tee ".artifacts/$ns.log"
+              fi
+            done
+          fi
+      - name: Conectar con GKE
+        id: gke
+        if: vars.GCP_PROJECT_ID != ''
+        uses: google-github-actions/get-gke-credentials@3da1e46a907576cefaa90c484278bb5b259dd395 # v3.0.0
+        with:
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          location: ${{ vars.GCP_REGION }}
+          cluster_name: kambista
+      - name: Desplegar en GKE
+        if: vars.GCP_PROJECT_ID != ''
+        env:
+          REPORTS_BUCKET: ${{ vars.GCP_PROJECT_ID }}-reports
+          ROLLOUT_TIMEOUT: 600s
+          POD_TIMEOUT: 300
+        run: scripts/deploy.sh "$TARGET" "$SERVICE" "$IMAGE"
+      - name: Recoger diagnósticos de GKE
+        if: always() && steps.gke.outcome == 'success'
+        run: scripts/diagnose.sh "reports-$TARGET" 2>&1 | tee ".artifacts/gke-reports-$TARGET.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/
+          include-hidden-files: true
+          retention-days: 7
+      - name: Notificar en Slack
+        if: always()
+        # Un fallo al notificar no cambia el resultado del despliegue.
+        continue-on-error: true
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: scripts/notify-slack.sh "${{ job.status }}"

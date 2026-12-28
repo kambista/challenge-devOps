@@ -1,0 +1,27 @@
+groups:
+  - name: reports-api
+    rules:
+      - alert: ReportsApiNotReady
+        expr: probe_success{job="reports-ready"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: '/ready no responde 200 en {{ $labels.namespace }}'
+          action: 'Revisar MongoDB y los logs: scripts/diagnose.sh {{ $labels.namespace }}'
+      - alert: ReportsReplicasUnavailable
+        expr: kube_deployment_status_replicas_unavailable{namespace=~"reports-.+"} > 0
+        for: 3m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.deployment }} tiene {{ $value }} réplicas no disponibles en {{ $labels.namespace }}'
+      - alert: ReportsContainerRestarting
+        expr: increase(kube_pod_container_status_restarts_total{namespace=~"reports-.+"}[10m]) > 2
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.pod }} se reinicia de forma repetida en {{ $labels.namespace }}'
+      - alert: ReportsHpaAtMaximum
+        expr: kube_horizontalpodautoscaler_status_current_replicas >= kube_horizontalpodautoscaler_spec_max_replicas
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: '{{ $labels.horizontalpodautoscaler }} lleva 10 minutos en su máximo de réplicas en {{ $labels.namespace }}'

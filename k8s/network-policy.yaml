@@ -1,0 +1,20 @@
+# A MongoDB, que no tiene autenticación, solo llega la API de su mismo namespace.
+# La API no lleva política: en kind, cada conexión nueva a un pod con política pasa por
+# una cola en espacio de usuario, y bajo carga eso provocó timeouts durante los rollouts.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mongodb
+  namespace: reports-qa
+spec:
+  podSelector:
+    matchLabels:
+      app: mongodb
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: reports-api
+      ports:
+        - {protocol: TCP, port: 27017}

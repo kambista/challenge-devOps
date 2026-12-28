@@ -1,0 +1,170 @@
+# Identidad propia de la API. En GKE se le concede escribir en el bucket; en kind no tiene permisos.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reports-api
+  namespace: reports-qa
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: reports-api
+  namespace: reports-qa
+data:
+  APP_ENV: "qa"
+  PORT: "3000"
+  MONGODB_URI: mongodb://mongodb:27017/reports
+  # Vacío: disco local del pod. scripts/render.sh lo rellena si se define REPORTS_BUCKET.
+  REPORTS_BUCKET: ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reports-api
+  namespace: reports-qa
+spec:
+  # Sin replicas: las gestiona el HPA, y fijarlas aquí desharía su escalado en cada apply.
+  revisionHistoryLimit: 4
+  minReadySeconds: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: reports-api
+  template:
+    metadata:
+      labels:
+        app: reports-api
+    spec:
+      serviceAccountName: reports-api
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # Si la primera conexión falla, el driver de MongoDB no se recupera hasta reiniciar
+      # el proceso. Se espera a MongoDB antes de arrancar la API.
+      initContainers:
+        - name: wait-mongodb
+          image: reports-api:v1
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          command:
+            - node
+            - -e
+            - |
+              const net = require('node:net');
+              const retry = () => {
+                const socket = net.connect({ host: 'mongodb', port: 27017, timeout: 2000 });
+                socket.on('connect', () => process.exit(0));
+                socket.on('timeout', () => socket.destroy(new Error('timeout')));
+                socket.on('error', (error) => {
+                  console.log('Esperando a MongoDB:', error.message);
+                  setTimeout(retry, 2000);
+                });
+              };
+              retry();
+      containers:
+        - name: reports-api
+          image: reports-api:v1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: reports-api
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          # El proceso cierra el puerto al recibir SIGTERM. La pausa da tiempo a retirar
+          # el pod de los EndpointSlices para no rechazar peticiones en un rollout.
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
+          # Con /ready, un proceso que arranca sin conectar se reinicia en vez de quedar atascado.
+          startupProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 3
+            timeoutSeconds: 4
+            failureThreshold: 10
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 2
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reports-api
+  namespace: reports-qa
+spec:
+  selector:
+    app: reports-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: reports-api
+  namespace: reports-qa
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: reports-api
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: reports-api
+  namespace: reports-qa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: reports-api
+  minReplicas: 2
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 70}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120

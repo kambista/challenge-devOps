@@ -1,0 +1,13 @@
+# El HPA necesita metrics-server, que kind no incluye.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  # Copia sin cambios de la versión v0.9.2 oficial, para no depender de la descarga.
+  - components.yaml
+patches:
+  - target: {kind: Deployment, name: metrics-server}
+    # El kubelet de kind usa un certificado autofirmado. No usar en un clúster real.
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --kubelet-insecure-tls

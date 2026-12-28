@@ -1,0 +1,28 @@
+name: Kambista
+on:
+  push:
+    branches: [main, 'feature/**', 'fix/**']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Entorno simulado
+        type: choice
+        required: true
+        options: [qa, production]
+      version:
+        description: 'Opcional: desplegar una imagen existente (por ejemplo v2)'
+        required: false
+        type: string
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+jobs:
+  deploy:
+    uses: ./.github/workflows/deploy.yml
+    with:
+      service_name: reports-api
+      environment: ${{ inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'qa') }}
+      version: ${{ inputs.version || '' }}
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

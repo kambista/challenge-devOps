@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - prometheus.yaml
+  - exporters.yaml
+  - grafana.yaml
+# El nombre lleva un hash del contenido: cambiar una regla o un panel reinicia el pod.
+configMapGenerator:
+  - name: prometheus
+    namespace: monitoring
+    files: [config/prometheus.yml, config/alerts.yml]
+  - name: blackbox
+    namespace: monitoring
+    files: [config/blackbox.yml]
+  - name: grafana
+    namespace: monitoring
+    files: [config/datasource.yml, config/dashboards.yml]
+  - name: grafana-dashboard
+    namespace: monitoring
+    files: [config/reports.json]

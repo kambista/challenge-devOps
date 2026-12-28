@@ -1,0 +1,28 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+rule_files: [/etc/prometheus/alerts.yml]
+scrape_configs:
+  # Descubre el Service de la API en cada ambiente (reports-qa, reports-production).
+  - job_name: reports-ready
+    metrics_path: /probe
+    params: {module: [ready]}
+    kubernetes_sd_configs: [{role: service}]
+    relabel_configs:
+      - {source_labels: [__meta_kubernetes_namespace, __meta_kubernetes_service_port_name], regex: 'reports-.+;http', action: keep}
+      - {source_labels: [__address__], regex: '(.+)', replacement: 'http://$1/ready', target_label: __param_target}
+      - {source_labels: [__param_target], target_label: instance}
+      - {source_labels: [__meta_kubernetes_namespace], target_label: namespace}
+      - {target_label: __address__, replacement: 'blackbox:9115'}
+  - job_name: kube-state-metrics
+    honor_labels: true
+    static_configs: [{targets: ['kube-state-metrics:8080']}]
+  # CPU y memoria por contenedor, desde el kubelet.
+  - job_name: cadvisor
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    authorization: {credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token}
+    tls_config: {insecure_skip_verify: true} # Certificado autofirmado del kubelet de kind.
+    kubernetes_sd_configs: [{role: node}]
+    metric_relabel_configs:
+      - {source_labels: [__name__, namespace], regex: 'container_(cpu_usage_seconds_total|memory_working_set_bytes);reports-.+', action: keep}

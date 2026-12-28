@@ -1,0 +1,23 @@
+services:
+  mongodb:
+    image: mongo:8.0.40
+    user: mongodb
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  api:
+    image: reports-api:v1
+    build: .
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      APP_ENV: local
+      MONGODB_URI: mongodb://mongodb:27017/reports
+    ports: ["127.0.0.1:3000:3000"]
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,size=64m"]
+    cap_drop: [ALL]
