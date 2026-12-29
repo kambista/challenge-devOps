@@ -1,0 +1,27 @@
+name: CD
+
+on:
+  push:
+    branches: [main, 'feature/**', 'fix/**']
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente a desplegar
+        type: choice
+        options: [qa, production]
+        required: true
+      version:
+        description: Versión ya publicada (ej. v3). Vacío para construir una nueva
+        type: string
+        required: false
+
+jobs:
+  deploy:
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/deploy.yaml
+    with:
+      service_name: reports-api
+      environment: ${{ inputs.environment || (github.ref_name == 'main' && 'production' || 'qa') }}
+      version: ${{ inputs.version || '' }}

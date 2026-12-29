@@ -1,0 +1,11 @@
+namespace: reports-production
+resources:
+  - ../../base
+patches:
+  - target:
+      kind: ConfigMap
+      name: reports-api
+    patch: |-
+      - op: replace
+        path: /data/APP_ENV
+        value: production

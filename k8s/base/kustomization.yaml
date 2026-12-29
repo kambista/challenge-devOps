@@ -1,0 +1,6 @@
+resources:
+  - 00-namespace.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - mongodb.yaml
+  - service.yaml

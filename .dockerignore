@@ -1,0 +1,8 @@
+.dockerignore
+node_modules
+Dockerfile*
+.git
+.gitignore
+.env*
+README.md
+credentials.json

@@ -159,3 +159,159 @@ No es obligatorio, pero **se valorará mucho** y puede marcar la diferencia en l
 Para cualquier duda o consulta, contacta a talentohumano@kambista.com.
 
 ¡Muchos éxitos! 🚀
+
+## Mi solución
+
+### Arquitectura
+
+La API (Node.js 24 y Express) se empaqueta en una imagen Docker y se despliega en Kubernetes junto a MongoDB
+
+![Arquitectura de la solución](docs/arquitectura.drawio.png)
+
+| Ruta | Contenido |
+| --- | --- |
+| `Dockerfile`, `.dockerignore` | Imagen de la API |
+| `k8s/base/` | Manifiestos comunes |
+| `k8s/overlays/qa`, `k8s/overlays/production` | Diferencias por ambiente (namespace y `APP_ENV`) |
+| `skaffold.yaml` | Build y despliegue con los perfiles `qa` y `production` |
+| `broken-deployment/` | Manifiestos del reto ya corregidos |
+
+### Requisitos
+
+Docker, kind, kubectl y skaffold
+
+### Desplegar con Docker
+
+```bash
+docker build -t reports-api:v0 .
+docker network create kambista
+docker run -d --name mongodb --network kambista mongo:8.0
+docker run -d --name api --network kambista -p 3000:3000 \
+  -e MONGODB_URI=mongodb://mongodb:27017/reports reports-api:v0
+
+curl localhost:3000/ready
+curl localhost:3000/health
+curl -X POST localhost:3000/reports -H 'Content-Type: application/json' -d '{"title":"docker","description":"prueba local"}'
+
+docker rm -f api mongodb && docker network rm kambista
+```
+
+Decisiones sobre la imagen:
+
+- Base `node:24-alpine`: imagen ligera de node 24
+- `npm ci --omit=dev && npm cache clean --force`: instalación sin dependencias de desarrollo y con limpieza de cache
+- El proceso corre con el usuario `node`, no como root
+- `CMD ["node", "src/server.js"]`: Node es PID 1, recibe `SIGTERM` y cierra ordenadamente
+- `.dockerignore` evita enviar archivos innecesarios o sensibles al build
+
+### Desplegar en Kubernetes
+
+```bash
+kind create cluster --name kambista
+
+skaffold run -p qa -t v1
+skaffold run -p production -t v1
+```
+
+Cada ambiente usa su propio namespace (`reports-qa` y `reports-production`), con su propia base de datos MongoDB
+
+Probar el servicio:
+
+```bash
+kubectl port-forward -n reports-<qa|production> svc/reports-api 8080:80
+
+# en otra terminal
+curl -i localhost:8080/health
+curl -i localhost:8080/ready
+curl -i -X POST localhost:8080/reports \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"prueba","description":"local"}'
+```
+
+### Troubleshooting de `broken-deployment`
+
+Los errores descritos se encuentran corregidos en los manifiestos de la carpeta `broken-deployment`
+
+#### Error 1: la imagen no se puede descargar
+
+- **Síntoma:** pods desplegados con el error `ImagePullBackOff`
+- **Comandos:** `kubectl describe pod <pod> -n devops-test`
+- **Causa:** la imagen existía de manera local en Docker, pero no en el nodo de kind, así que Kubernetes intentó descargarla de Docker Hub
+![Error 1](docs/Error1.png)
+- **Corrección:** Cargar la imagen en el cluster de kind con el comando `kind load docker-image reports-api:v0 --name kambista`
+
+#### Error 2: el contenedor se reinicia
+
+- **Síntoma:** pods desplegados con el error `restarting failed container`
+- **Comandos:** `kubectl logs <pod> -n devops-test`, muestra `Falta la variable de entorno MONGODB_URI`
+- **Causa:** el ConfigMap definía `MONGO_URL`, pero la aplicación necesita `MONGODB_URI` para arrancar
+![Error 2.1](docs/Error2.1.png)
+![Error 2.2](docs/Error2.2.png)
+- **Corrección:** renombrar la variable de entorno, aplicar el configmap y reiniciar los pods  `kubectl rollout restart deployment/reports-api -n devops-test`
+
+#### Error 3: el pod nunca queda listo
+
+- **Síntoma:** pod `Running` pero no `READY`, con `Readiness probe failed: statuscode: 404`
+- **Comandos:** `kubectl describe pod <pod> -n devops-test`
+- **Causa:** `readinessProbe` apuntaba a una ruta que no existe en la API
+![Error 3](docs/Error3.png)
+- **Corrección:** cambiar la ruta a `/ready`, aplicar el deployment y reiniciar los pods  `kubectl rollout restart deployment/reports-api -n devops-test`
+
+
+#### Error 4: el Service no llega a la API
+
+- **Síntoma:** `connection refused` al acceder a través del Service
+- **Comandos:** `kubectl port-forward -n devops-test svc/reports-api 8080:80`
+- **Causa:** el service definía `targetPort: 8080`, pero el contenedor escucha en el puerto 3000
+![Error 4](docs/Error4.png)
+- **Corrección:** cambiar `targetPort: 3000` en el service
+
+#### Verificación y observabilidad
+
+Resultado: se verifican los logs, eventos y estado. Todos los pods listos en estado `1/1 Running` y el endpoint `/ready` responde `HTTP 200 OK` a través del service
+
+`kubectl get pods,deployments,svc -n devops-test`
+![Valid 1](docs/valid1.png)
+
+`kubectl run curl -n devops-test --rm -it --restart=Never --image=curlimages/curl -- curl -i http://reports-api/ready`
+![Valid 2](docs/valid2.png)
+
+`kubectl logs deployment/reports-api -n devops-test`
+![Valid 3](docs/valid3.png)
+
+`kubectl get events -n devops-test --sort-by=.lastTimestamp`
+![Valid 4](docs/valid4.png)
+
+### Pipeline y versionado
+
+`cd.yaml` define los disparadores (`feature/**` y `fix/**` a QA, `main` a producción, o manual) y llama a `deploy.yaml`, que valida el ambiente, ejecuta lint y pruebas, publica la imagen en GHCR, genera y valida los manifiestos, despliega en kind y verifica los endpoints de la API con `scripts/smoke-test.sh`.
+
+Cada imagen se etiqueta `v<run_number>`. La numeración es incremental y puede tener saltos si una ejecución falla.
+
+### Rollback
+
+Probado en el clúster local, en `reports-production`.
+
+**1. Generar una nueva revisión.** Se agrega una variable de prueba (`DEMO=2`), lo que cambia el deployment y crea la revisión 2.
+
+```bash
+kubectl set env deployment/reports-api -n reports-production DEMO=2
+kubectl rollout history deployment/reports-api -n reports-production
+```
+
+![Creación de la revisión 2](docs/rollback1.png)
+
+**2. Volver a la versión anterior.**
+
+```bash
+kubectl rollout undo deployment/reports-api -n reports-production
+kubectl rollout status deployment/reports-api -n reports-production
+```
+
+![Rollback aplicado](docs/rollback2.png)
+
+La revisión 1 pasa a ser la 3 y la variable `DEMO` desaparece.
+
+`rollout undo` es una medida de emergencia: no revierte el ConfigMap ni los datos de MongoDB, y no cambia el repositorio. Después se debe corregir en Git y volver a desplegar. El `Warning` de la captura se refiere justamente a esta diferencia entre el clúster y lo aplicado con `kubectl apply`.
+
+El clúster del workflow es efímero, por lo que en CI la mejora es redesplegar una versión ya publicada en GHCR. Para volver a una versión publicada ejecutar manualmente el wrokflow `CD`, indicando el ambiente y la versión (vN). Se redespliega esa imagen sin reconstruirla, con los manifiestos de la rama elegida.

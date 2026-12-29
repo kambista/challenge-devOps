@@ -1,0 +1,21 @@
+apiVersion: skaffold/v4beta11
+kind: Config
+build:
+  artifacts:
+    - image: reports-api
+  local:
+    push: false
+manifests:
+  kustomize:
+    paths: [k8s/base]
+deploy:
+  kubectl: {}
+profiles:
+  - name: qa
+    manifests:
+      kustomize:
+        paths: [k8s/overlays/qa]
+  - name: production
+    manifests:
+      kustomize:
+        paths: [k8s/overlays/production]

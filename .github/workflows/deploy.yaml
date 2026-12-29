@@ -1,0 +1,110 @@
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        type: string
+        required: true
+      environment:
+        type: string
+        required: true
+      version:
+        type: string
+        required: false
+        default: ''
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar ambiente
+        env:
+          TARGET: ${{ inputs.environment }}
+        run: |
+          case "$TARGET" in
+            qa|production) echo "Ambiente: $TARGET" ;;
+            *) echo "::error::Ambiente no válido: $TARGET"; exit 1 ;;
+          esac
+
+  test:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      SERVICE: ${{ inputs.service_name }}
+      TARGET: ${{ inputs.environment }}
+      VERSION: ${{ inputs.version || format('v{0}', github.run_number) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Definir imagen
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          echo "REPO=$REPO" >> "$GITHUB_ENV"
+          echo "IMAGE=$REPO/$SERVICE:$VERSION" >> "$GITHUB_ENV"
+
+      - name: Instalar Skaffold
+        run: |
+          curl -fsSLo skaffold https://storage.googleapis.com/skaffold/releases/latest/skaffold-linux-amd64
+          sudo install skaffold /usr/local/bin/skaffold
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir y publicar
+        if: inputs.version == ''
+        run: skaffold build --default-repo="$REPO" -t "$VERSION" --push --file-output=build.json
+
+      - name: Reutilizar imagen publicada
+        if: inputs.version != ''
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+$ ]] || { echo "::error::Versión no válida: $VERSION"; exit 1; }
+          printf '{"builds":[{"imageName":"%s","tag":"%s"}]}' "$SERVICE" "$IMAGE" > build.json
+
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: ci
+
+      - name: Generar manifiestos
+        run: |
+          sed -i -E 's/@sha256:[0-9a-f]{64}//g' build.json
+          cat build.json
+          skaffold render -p "$TARGET" -a build.json --digest-source=none --output rendered.yaml
+          grep "image:" rendered.yaml
+          grep -F "image: $IMAGE" rendered.yaml
+      - name: Validar manifiestos
+        run: kubectl apply --dry-run=client -f rendered.yaml
+
+      - name: Cargar imagen en kind
+        run: |
+          docker pull "$IMAGE"
+          kind load docker-image "$IMAGE" --name ci
+
+      - name: Desplegar
+        run: kubectl apply -f rendered.yaml
+
+      - name: Verificar
+        run: ./scripts/smoke-test.sh "$TARGET" "$SERVICE"
+
+      - name: Diagnóstico si falla
+        if: failure()
+        run: |
+          kubectl get pods,deployments -n "reports-$TARGET" || true
+          kubectl get events -n "reports-$TARGET" --sort-by=.lastTimestamp || true
+          kubectl logs "deployment/$SERVICE" -n "reports-$TARGET" || true
