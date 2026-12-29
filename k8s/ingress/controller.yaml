@@ -1,0 +1,84 @@
+# Controlador limitado al namespace de ensayo. Sin puertos publicados en el host.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: reports-router
+  namespace: reports-local
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: reports-router
+  namespace: reports-local
+rules:
+  - apiGroups: [""]
+    resources: [services, secrets]
+    verbs: [get, list, watch]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: ["networking.k8s.io"]
+    resources: [ingresses]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: reports-router
+  namespace: reports-local
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: reports-router
+subjects:
+  - kind: ServiceAccount
+    name: reports-router
+    namespace: reports-local
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reports-router
+  namespace: reports-local
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: reports-router
+  template:
+    metadata:
+      labels:
+        app: reports-router
+    spec:
+      serviceAccountName: reports-router
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: traefik
+          image: traefik:v3.8.3
+          args:
+            - --entrypoints.web.address=:8000
+            - --ping=true
+            - --ping.entrypoint=web
+            - --providers.kubernetesingress=true
+            - --providers.kubernetesingress.namespaces=reports-local
+            - --providers.kubernetesingress.disableclusterscoperesources=true
+            - --global.checknewversion=false
+          ports:
+            - name: web
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /ping
+              port: web
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]

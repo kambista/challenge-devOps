@@ -1,0 +1,117 @@
+name: Deploy to ephemeral kind
+on:
+  workflow_call:
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
+    inputs:
+      service_name:
+        required: true
+        type: string
+      environment:
+        required: true
+        type: string
+      version:
+        type: string
+        default: ''
+env:
+  TARGET: ${{ inputs.environment }}
+  SERVICE: ${{ inputs.service_name }}
+  VERSION: ${{ inputs.version }}
+  CLUSTER: reports-ci
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate deployment request
+        run: |
+          scripts/validate.sh "$TARGET" "$SERVICE" "${VERSION:-v$GITHUB_RUN_NUMBER}"
+          if [[ $TARGET == production && $GITHUB_REF != refs/heads/main ]]; then
+            echo "Producción requiere main"
+            exit 1
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Lint and test
+        run: |
+          npm ci --ignore-scripts
+          npm run lint
+          npm test
+          shellcheck scripts/*.sh
+  release:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned tools
+        run: scripts/install-ci.sh
+      - name: Test invalid inputs and both environment renders
+        run: scripts/test-render.sh
+      - name: Publish or pull image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          scripts/image.sh
+      - name: Create cluster
+        run: kind create cluster --name "$CLUSTER" --wait 150s
+      - name: Enable CPU metrics in kind
+        run: scripts/metrics.sh
+      - name: Render, validate and deploy
+        run: scripts/deploy.sh "$TARGET" "$SERVICE" "$IMAGE"
+      - name: Check service and report creation
+        run: scripts/smoke.sh "$TARGET" "$SERVICE"
+      - name: Verify ingress, autoscaling and disruption budget
+        run: |
+          scripts/ingress.sh "$TARGET"
+          kubectl -n "reports-$TARGET" wait --for=condition=ScalingActive "hpa/$SERVICE" --timeout=120s
+          kubectl -n "reports-$TARGET" get hpa,pdb,networkpolicy
+          kubectl -n "reports-$TARGET" get pdb "$SERVICE" -o json | jq -e '.status.disruptionsAllowed >= 1'
+      - name: Collect diagnostics
+        if: failure()
+        run: |
+          mkdir -p .artifacts
+          scripts/diagnose.sh "$TARGET" 2>&1 | tee .artifacts/diagnostics.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: deployment-${{ inputs.environment }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          path: |
+            .artifacts/namespace.yaml
+            .artifacts/rendered.yaml
+            .artifacts/diagnostics.log
+      - name: Remove temporary cluster
+        if: always()
+        run: kind delete cluster --name "$CLUSTER"
+  notify:
+    needs: [check, release]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 2
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Notify Slack of deployment result
+        env:
+          RESULT: ${{ needs.check.result == 'success' && needs.release.result || needs.check.result }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: node scripts/notify-slack.js

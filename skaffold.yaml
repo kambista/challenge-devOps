@@ -1,0 +1,12 @@
+apiVersion: skaffold/v4beta13
+kind: Config
+metadata:
+  name: reports-api
+build:
+  artifacts:
+    - image: reports-api
+manifests:
+  rawYaml:
+    - .artifacts/input/*.yaml
+deploy:
+  kubectl: {}

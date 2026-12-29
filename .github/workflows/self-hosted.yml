@@ -1,0 +1,64 @@
+name: Reports QA on disposable runner
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qa:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Eduvent/challenge-devOps' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: [self-hosted, linux, x64, "reports-qa-${{ github.run_id }}"]
+    timeout-minutes: 20
+    env:
+      CLUSTER: reports-ci
+      IMAGE: reports-api:v${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check runner and test API
+        env:
+          EXECUTOR: ${{ runner.environment }}
+        run: |
+          test "$EXECUTOR" = self-hosted
+          echo "QA · $EXECUTOR · $RUNNER_OS $RUNNER_ARCH · $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          npm ci --ignore-scripts
+          npm run lint
+          npm test
+          shellcheck scripts/*.sh
+      - name: Install kind and Skaffold
+        run: scripts/install-ci.sh
+      - name: Validate manifests and build local image
+        run: |
+          scripts/test-render.sh
+          docker build -t "$IMAGE" .
+      - name: Deploy QA in kind
+        run: |
+          kind create cluster --name "$CLUSTER" --wait 150s
+          scripts/metrics.sh
+          scripts/deploy.sh qa reports-api "$IMAGE"
+      - name: Verify API, ingress and autoscaling
+        run: |
+          scripts/smoke.sh qa reports-api
+          scripts/ingress.sh qa
+          kubectl -n reports-qa wait --for=condition=ScalingActive hpa/reports-api --timeout=120s
+          kubectl -n reports-qa get pdb reports-api -o json | jq -e '.status.disruptionsAllowed >= 1'
+      - name: Diagnose failure
+        if: failure()
+        run: scripts/diagnose.sh qa
+      - name: Remove cluster
+        if: always()
+        run: |
+          if command -v kind >/dev/null; then
+            kind delete cluster --name "$CLUSTER"
+          fi

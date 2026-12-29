@@ -1,0 +1,34 @@
+rule_files: [rules.yml]
+evaluation_interval: 5s
+tests:
+  - name: El exporter deja de responder y luego vuelve
+    interval: 5s
+    input_series:
+      - series: 'up{job="reports-ready",instance="api"}'
+        values: '1 0 0 0 0 1'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: ReportsProbeMissing
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: ReportsProbeMissing
+        exp_alerts:
+          - exp_labels: {job: reports-ready, instance: api}
+            exp_annotations:
+              summary: Prometheus no recibe datos de Blackbox Exporter.
+      - eval_time: 20s
+        alertname: ReportsNotReady
+        exp_alerts: []
+      - eval_time: 25s
+        alertname: ReportsProbeMissing
+        exp_alerts: []
+  - name: La serie de scraping desaparece por completo
+    interval: 5s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: ReportsProbeMissing
+        exp_alerts:
+          - exp_labels: {job: reports-ready}
+            exp_annotations:
+              summary: Prometheus no recibe datos de Blackbox Exporter.

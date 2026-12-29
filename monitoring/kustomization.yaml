@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: reports-monitoring
+resources: [namespace.yaml, deployment.yaml]
+configMapGenerator:
+  - name: probes
+    files: [prometheus.yml, blackbox.yml, rules.yml]
+  - name: dashboard
+    files: [datasource.yaml, provider.yaml, reports.json]

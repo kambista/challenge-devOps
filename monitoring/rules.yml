@@ -1,0 +1,13 @@
+groups:
+  - name: reports
+    rules:
+      - alert: ReportsNotReady
+        expr: probe_success{job="reports-ready"} == 0
+        for: 15s
+        annotations:
+          summary: La sonda no pudo validar /ready durante 15 segundos.
+      - alert: ReportsProbeMissing
+        expr: up{job="reports-ready"} == 0 or absent(up{job="reports-ready"})
+        for: 15s
+        annotations:
+          summary: Prometheus no recibe datos de Blackbox Exporter.

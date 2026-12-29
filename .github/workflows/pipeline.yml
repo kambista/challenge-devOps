@@ -1,0 +1,27 @@
+name: Reports pipeline
+on:
+  push:
+    branches: ['feature/**', 'fix/**', main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Ambiente
+        required: true
+        type: choice
+        options: [qa, production]
+      version:
+        description: Versión publicada para rollback (vacío para construir)
+        type: string
+        required: false
+permissions:
+  contents: read
+  packages: write
+jobs:
+  deploy:
+    uses: ./.github/workflows/deploy.yml
+    secrets:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    with:
+      service_name: reports-api
+      environment: ${{ inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'qa') }}
+      version: ${{ inputs.version || '' }}
