@@ -1,0 +1,38 @@
+apiVersion: skaffold/v4beta13
+kind: Config
+metadata:
+  name: reports-api
+
+build:
+  artifacts:
+    - image: reports-api
+      context: .
+      docker:
+        dockerfile: Dockerfile
+  local:
+    push: false
+
+manifests:
+  kustomize:
+    paths:
+      - k8s/base
+
+deploy:
+  kubectl: {}
+
+verify:
+  - name: reports-api-health
+    container:
+      name: health-check
+      image: curlimages/curl:8.17.0
+      command:
+        - /bin/sh
+        - -c
+        - >-
+          curl --fail --silent --show-error
+          http://reports-api.kambista.svc.cluster.local:3000/health
+          &&
+          curl --fail --silent --show-error
+          http://reports-api.kambista.svc.cluster.local:3000/ready
+    executionMode:
+      kubernetesCluster: {}

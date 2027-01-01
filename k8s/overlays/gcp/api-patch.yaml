@@ -1,0 +1,17 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reports-api
+  namespace: kambista
+spec:
+  replicas: 2
+  template:
+    spec:
+      serviceAccountName: reports-api
+      containers:
+        - name: reports-api
+          env:
+            - name: APP_ENV
+              value: production
+            - name: REPORTS_BUCKET
+              value: kambista-devops-challenge-storage

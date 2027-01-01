@@ -1,0 +1,20 @@
+datadog:
+  site: datadoghq.com
+  clusterName: kambista-devops
+  apiKeyExistingSecret: datadog-secret
+  logs:
+    enabled: true
+    containerCollectAll: false
+  containerIncludeLogs: "kube_namespace:kambista"
+  kubeStateMetricsCore:
+    enabled: true
+  systemProbe:
+    enabled: false
+  discovery:
+    enabled: false
+  tags:
+    - env:production
+    - project:kambista-challenge-devops
+
+clusterAgent:
+  enabled: true

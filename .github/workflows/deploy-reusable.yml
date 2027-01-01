@@ -1,0 +1,198 @@
+name: Reusable deployment
+
+on:
+  workflow_call:
+    inputs:
+      service_name:
+        description: Service and image name
+        required: true
+        type: string
+      environment:
+        description: Target environment (qa or production)
+        required: true
+        type: string
+      image_tag:
+        description: Existing immutable image tag used for a manual rollback
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+
+    steps:
+      - name: Validate environment
+        shell: bash
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          case "${TARGET_ENVIRONMENT}" in
+            qa|production) ;;
+            *)
+              echo "Invalid environment: ${TARGET_ENVIRONMENT}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Set image metadata
+        shell: bash
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+          REQUESTED_IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          if [[ "${SERVICE_NAME}" != "reports-api" ]]; then
+            echo "Invalid service name: ${SERVICE_NAME}" >&2
+            exit 1
+          fi
+
+          if [[ -n "${REQUESTED_IMAGE_TAG}" && "${TARGET_ENVIRONMENT}" != "production" ]]; then
+            echo "An existing image tag can only be used in production." >&2
+            exit 1
+          fi
+
+          if [[ -n "${REQUESTED_IMAGE_TAG}" && ! "${REQUESTED_IMAGE_TAG}" =~ ^production-v[0-9]+-[0-9]+$ ]]; then
+            echo "Invalid rollback tag: ${REQUESTED_IMAGE_TAG}" >&2
+            exit 1
+          fi
+
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          VERSION="${REQUESTED_IMAGE_TAG:-${TARGET_ENVIRONMENT}-v${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}}"
+          IMAGE="ghcr.io/${OWNER}/${SERVICE_NAME}:${VERSION}"
+          ROLLBACK="false"
+          if [[ -n "${REQUESTED_IMAGE_TAG}" ]]; then
+            ROLLBACK="true"
+          fi
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          echo "IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+          echo "ROLLBACK=${ROLLBACK}" >> "${GITHUB_ENV}"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish versioned image
+        if: env.ROLLBACK != 'true'
+        run: |
+          docker build --tag "${IMAGE}" .
+          docker push "${IMAGE}"
+
+      - name: Pull existing image for rollback
+        if: env.ROLLBACK == 'true'
+        run: docker pull "${IMAGE}"
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kambista-ci
+          wait: 120s
+
+      - name: Load published image into kind
+        run: kind load docker-image "${IMAGE}" --name kambista-ci
+
+      - name: Install Skaffold
+        run: |
+          curl --fail --location --output skaffold-linux-amd64 \
+            https://storage.googleapis.com/skaffold/releases/v2.26.0/skaffold-linux-amd64
+          curl --fail --location --output skaffold-linux-amd64.sha256 \
+            https://storage.googleapis.com/skaffold/releases/v2.26.0/skaffold-linux-amd64.sha256
+          sha256sum --check skaffold-linux-amd64.sha256
+          sudo install skaffold-linux-amd64 /usr/local/bin/skaffold
+          skaffold version
+
+      - name: Create Skaffold build metadata
+        shell: bash
+        run: |
+          cat > build-artifacts.json <<EOF
+          {
+            "builds": [
+              {
+                "imageName": "reports-api",
+                "tag": "${IMAGE}"
+              }
+            ]
+          }
+          EOF
+
+      - name: Render manifests
+        run: skaffold render --build-artifacts build-artifacts.json --output rendered-manifests.yaml
+
+      - name: Configure simulated environment
+        shell: bash
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          kubectl create configmap reports-api-config \
+            --namespace kambista \
+            --from-literal=PORT=3000 \
+            --from-literal=MONGODB_URI=mongodb://mongodb:27017/reports \
+            --from-literal=APP_ENV="${TARGET_ENVIRONMENT}" \
+            --dry-run=client \
+            --output=yaml > environment-configmap.yaml
+          python3 - <<'PY'
+          from pathlib import Path
+
+          manifests = Path("rendered-manifests.yaml")
+          text = manifests.read_text()
+          marker = "kind: ConfigMap\nmetadata:\n  name: reports-api-config"
+          marker_position = text.index(marker)
+          start = text.rfind("apiVersion: v1", 0, marker_position)
+          end = text.index("\n---", marker_position)
+          replacement = Path("environment-configmap.yaml").read_text().rstrip()
+          manifests.write_text(text[:start] + replacement + text[end:])
+          PY
+
+      - name: Validate manifests
+        run: kubectl apply --dry-run=client --filename rendered-manifests.yaml
+
+      - name: Deploy manifests
+        run: skaffold deploy --build-artifacts build-artifacts.json --status-check=true
+
+      - name: Verify rollout and endpoints
+        run: bash scripts/verify-deployment.sh kambista reports-api reports-api 3000 3000
+
+      - name: Run Skaffold verification
+        run: skaffold verify
+
+      - name: Write deployment summary
+        if: always()
+        shell: bash
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          {
+            echo "## Deployment ${TARGET_ENVIRONMENT}"
+            echo "- Image: \`${IMAGE:-not-calculated}\`"
+            echo "- Version: \`${VERSION:-not-calculated}\`"
+            echo "- Rollback: \`${ROLLBACK:-false}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -1,0 +1,24 @@
+name: Deploy QA
+
+on:
+  push:
+    branches:
+      - "feature/**"
+      - "fix/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-qa
+  cancel-in-progress: true
+
+jobs:
+  deploy-qa:
+    uses: ./.github/workflows/deploy-reusable.yml
+    with:
+      service_name: reports-api
+      environment: qa
+      image_tag: ""
